@@ -596,13 +596,16 @@ class TextEmbeddingHandler(DequeueHandlerBase):
     @staticmethod
     def _resolve_non_empty_embedding_input(
         embedding_msg: EmbeddingMsg,
+        *,
+        supports_multimodal: bool = False,
     ) -> Optional[str | List[Any]]:
-        """Ensure text sent to embedding providers is non-empty.
+        """Ensure content sent to embedding providers is non-empty.
 
-        Scanned PDFs or blank files under ``vectors_only`` can yield an empty
-        string which OpenAI-compatible embedding providers reject with HTTP 400.
-        Fall back to the document name/URI basename so the item remains
-        searchable by filename, or return ``None`` if no fallback exists.
+        Scanned PDFs, blank files, or extracted images sent to text-only
+        embedding providers under ``vectors_only`` can yield an empty string
+        which OpenAI-compatible providers reject with HTTP 400. Fall back to
+        the document name/URI basename so the item remains searchable by
+        filename, or return ``None`` if no fallback exists.
         """
         msg = embedding_msg.message
         if isinstance(msg, str):
@@ -615,7 +618,12 @@ class TextEmbeddingHandler(DequeueHandlerBase):
                     has_content = True
                     break
                 if isinstance(item, dict):
-                    if item.get("type") in {"image", "image_url", "video", "audio"}:
+                    if supports_multimodal and item.get("type") in {
+                        "image",
+                        "image_url",
+                        "video",
+                        "audio",
+                    }:
                         has_content = True
                         break
                     text_val = item.get("text")
@@ -851,7 +859,17 @@ class TextEmbeddingHandler(DequeueHandlerBase):
                     self._merge_request_stats(queue_stats_id, processed=1)
                     return ProcessResult.success(delivery)
 
-                embed_input = self._resolve_non_empty_embedding_input(embedding_msg)
+                # Circuit breaker: if API is known-broken, re-enqueue and wait
+                provider = self._embedding_provider
+                if provider is None:
+                    raise RuntimeError("Account embedding provider is not initialized")
+                embedder = provider.bind(account_id)
+
+                supports_multimodal = bool(getattr(embedder, "supports_multimodal", False))
+                embed_input = self._resolve_non_empty_embedding_input(
+                    embedding_msg,
+                    supports_multimodal=supports_multimodal,
+                )
                 if embed_input is None:
                     logger.info(
                         "Skipping empty embedding input context=%s",
@@ -859,12 +877,6 @@ class TextEmbeddingHandler(DequeueHandlerBase):
                     )
                     self._merge_request_stats(queue_stats_id, processed=1)
                     return ProcessResult.success(delivery)
-
-                # Circuit breaker: if API is known-broken, re-enqueue and wait
-                provider = self._embedding_provider
-                if provider is None:
-                    raise RuntimeError("Account embedding provider is not initialized")
-                embedder = provider.bind(account_id)
 
                 # Generate embedding vector(s)
                 if embedder:

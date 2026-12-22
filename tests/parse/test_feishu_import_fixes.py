@@ -231,3 +231,41 @@ def test_resolve_non_empty_embedding_input_fallbacks():
     img_payload = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}]
     msg_img = EmbeddingMsg(message=img_payload, context_data={"account_id": "default"})
     assert TextEmbeddingHandler._resolve_non_empty_embedding_input(msg_img) == img_payload
+
+
+def test_image_only_embedding_input_falls_back_for_text_only_embedder():
+    msg = EmbeddingMsg(
+        message=[{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
+        context_data={
+            "account_id": "AIRS-PROD",
+            "name": "page1_img5.png",
+            "uri": "viking://resources/对客技术资料库/安全/网络架构图/page1_img5.png",
+        },
+    )
+    assert (
+        TextEmbeddingHandler._resolve_non_empty_embedding_input(
+            msg, supports_multimodal=False
+        )
+        == "page1_img5.png"
+    )
+    assert (
+        TextEmbeddingHandler._resolve_non_empty_embedding_input(
+            msg, supports_multimodal=True
+        )
+        == msg.message
+    )
+
+
+def test_write_source_url_manifest(tmp_path):
+    from openviking.parse.feishu_import import FeishuImportPlan
+
+    root = tmp_path / "对客技术资料库"
+    pdf = root / "资质" / "渗透报告.pdf"
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    pdf.write_bytes(b"%PDF-1.4")
+    plan = FeishuImportPlan(root=root)
+    plan.add(pdf, "https://xcn4e0le81w4.feishu.cn/wiki/Abc123", "tok1", "file")
+    manifest = FeishuAccessor._write_source_url_manifest(root, plan)
+    assert manifest == root / "_feishu_sources.md"
+    content = manifest.read_text(encoding="utf-8")
+    assert "| 资质/渗透报告.pdf | file | https://xcn4e0le81w4.feishu.cn/wiki/Abc123 |" in content

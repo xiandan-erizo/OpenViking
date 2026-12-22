@@ -670,6 +670,8 @@ class FeishuAccessor(DataAccessor):
                 if not root_dir.exists():
                     root_dir = temp_dir
                 plan.root = root_dir if root_dir.is_dir() else root_dir.parent
+                if include_source_url and root_dir.is_dir():
+                    self._write_source_url_manifest(root_dir, plan)
                 if skipped_items:
                     logger.info(
                         "Wiki space import incomplete skipped=%d degraded=true", len(skipped_items)
@@ -1478,6 +1480,45 @@ class FeishuAccessor(DataAccessor):
         lines.append("---")
         return "\n".join(lines) + "\n\n" + markdown
 
+
+    @staticmethod
+    def _write_source_url_manifest(
+        root_dir: Path,
+        plan: FeishuImportPlan,
+    ) -> Optional[Path]:
+        """Write a Markdown manifest mapping every imported file to its original Feishu URL.
+
+        Markdown exports carry ``source_url`` in YAML frontmatter, while binary
+        files (PDF/DOCX/etc.) cannot carry YAML frontmatter. Emitting
+        ``_feishu_sources.md`` in the imported root ensures downstream Compile
+        and agents can always look up the exact Feishu link for every file.
+        """
+        if not root_dir.is_dir() or not plan.entries:
+            return None
+        resolved_root = root_dir.resolve()
+        lines = [
+            "# Feishu Source URLs",
+            "",
+            "| Path | Type | Source URL |",
+            "| --- | --- | --- |",
+        ]
+        rows = 0
+        for entry in plan.entries:
+            if not entry.url:
+                continue
+            try:
+                rel = entry.path.resolve().relative_to(resolved_root).as_posix()
+            except ValueError:
+                rel = entry.path.name
+            safe_rel = rel.replace("|", "\\|")
+            doc_type = (entry.doc_type or entry.kind or "").replace("|", "\\|")
+            lines.append(f"| {safe_rel} | {doc_type} | {entry.url} |")
+            rows += 1
+        if rows == 0:
+            return None
+        manifest_path = root_dir / "_feishu_sources.md"
+        manifest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return manifest_path
     def _fetch_wiki_space_name(
         self,
         space_id: str,

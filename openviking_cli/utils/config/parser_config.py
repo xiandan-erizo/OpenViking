@@ -553,6 +553,7 @@ class FeishuConfig(ParserConfig):
     max_rows_per_sheet: int = 1000
     max_records_per_table: int = 1000
     download_images: bool = True
+    include_source_url: bool = False
     request_timeout: float = (
         30.0  # TODO: not yet passed to lark-oapi client, reserved for future use
     )

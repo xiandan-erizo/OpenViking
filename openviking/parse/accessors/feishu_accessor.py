@@ -551,7 +551,7 @@ class FeishuAccessor(DataAccessor):
                     )
                 doc_type, token, _ = resolved_wiki
             if (
-                doc_type in {"folder", "file", "slides"}
+                doc_type in {"folder", "file", "slides", "wiki_space"}
                 or (doc_type == "wiki" and recursive_wiki(kwargs))
             ) and kwargs.get("lark_file") is not None:
                 raise InvalidArgumentError(
@@ -632,12 +632,73 @@ class FeishuAccessor(DataAccessor):
                     is_temporary=True,
                 )
 
+            if doc_type == "wiki_space":
+                temp_dir = Path(
+                    tempfile.mkdtemp(prefix="ov_feishu_wiki_", dir=get_parser_download_temp_dir())
+                )
+                plan = self._new_import_plan(temp_dir, kwargs)
+                plan.source_url = source_str
+                include_source_url = self._should_include_source_url(kwargs)
+                skipped_items: list[dict[str, Any]] = []
+                try:
+                    space_title = await asyncio.to_thread(
+                        self._fetch_wiki_space_name,
+                        token,
+                        feishu_access_token=feishu_access_token,
+                    )
+                    root_dir = await self._materialize_wiki_space(
+                        token,
+                        space_title,
+                        temp_dir,
+                        feishu_access_token=feishu_access_token,
+                        skipped_items=skipped_items,
+                        strict=bool(kwargs.get("strict", False)),
+                        plan=plan,
+                        max_depth=self._positive_int_option(
+                            kwargs.get("feishu_max_depth"),
+                            default=20,
+                        ),
+                        max_nodes=self._positive_int_option(
+                            kwargs.get("feishu_max_nodes"),
+                            default=5000,
+                        ),
+                        include_source_url=include_source_url,
+                    )
+                except BaseException:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    raise
+                if not root_dir.exists():
+                    root_dir = temp_dir
+                plan.root = root_dir if root_dir.is_dir() else root_dir.parent
+                if skipped_items:
+                    logger.info(
+                        "Wiki space import incomplete skipped=%d degraded=true", len(skipped_items)
+                    )
+                return LocalResource(
+                    path=root_dir,
+                    feishu_plan=plan,
+                    source_type=SourceType.FEISHU,
+                    original_source=source_str,
+                    meta={
+                        "feishu_doc_type": "wiki_space",
+                        "feishu_content_kind": "directory",
+                        "feishu_token": token,
+                        "feishu_title": space_title,
+                        "original_filename": _title_as_filename(space_title),
+                        "_cleanup_path": str(temp_dir),
+                        "wiki_resolved": True,
+                        "feishu_wiki_space_id": token,
+                        "feishu_wiki_skipped_items": skipped_items,
+                    },
+                )
+
             if doc_type == "wiki" and recursive_wiki(kwargs):
                 temp_dir = Path(
                     tempfile.mkdtemp(prefix="ov_feishu_wiki_", dir=get_parser_download_temp_dir())
                 )
                 plan = self._new_import_plan(temp_dir, kwargs)
                 plan.source_url = source_str
+                include_source_url = self._should_include_source_url(kwargs)
                 skipped_items: list[dict[str, Any]] = []
                 try:
                     root = await asyncio.to_thread(
@@ -663,6 +724,7 @@ class FeishuAccessor(DataAccessor):
                             kwargs.get("feishu_max_nodes"),
                             default=5000,
                         ),
+                        include_source_url=include_source_url,
                     )
                 except BaseException:
                     shutil.rmtree(temp_dir, ignore_errors=True)
@@ -709,6 +771,15 @@ class FeishuAccessor(DataAccessor):
                 feishu_access_token=feishu_access_token,
                 media_download_extras=doc.media_download_extras,
             )
+
+            if self._should_include_source_url(kwargs):
+                markdown_content = self._prepend_source_frontmatter(
+                    markdown_content,
+                    source_url=source_str,
+                    title=doc.title,
+                    doc_type=doc.doc_type,
+                    token=doc.token,
+                )
 
             # Build metadata
             meta = {
@@ -806,6 +877,17 @@ class FeishuAccessor(DataAccessor):
         table_id = (query.get("table") or [None])[0]
         view_id = (query.get("view") or [None])[0]
 
+        if doc_type == "wiki_space":
+            space_title = self._fetch_wiki_space_name(
+                token,
+                feishu_access_token=feishu_access_token,
+            )
+            return FeishuSourcePreflight(
+                doc_type="wiki_space",
+                token=token,
+                source_name=_title_as_filename(space_title),
+                source_format="directory",
+            )
         if doc_type == "wiki" and recursive_wiki({"feishu_recursive": feishu_recursive}):
             node = self._resolve_wiki_tree_root(url, feishu_access_token=feishu_access_token)
             return FeishuSourcePreflight(
@@ -1050,6 +1132,8 @@ class FeishuAccessor(DataAccessor):
             raise ValueError(f"Cannot parse Feishu URL: {url}")
         if len(path_parts) >= 3 and path_parts[:2] == ["drive", "folder"]:
             return "folder", path_parts[2]
+        if len(path_parts) >= 3 and path_parts[0] == "wiki" and path_parts[1] in {"space", "settings"}:
+            return "wiki_space", path_parts[2]
         if path_parts[0] == "file":
             return "file", path_parts[1]
         if path_parts[0] in {"doc", "docs"}:
@@ -1166,6 +1250,7 @@ class FeishuAccessor(DataAccessor):
         plan: FeishuImportPlan,
         *,
         feishu_access_token: Optional[str] = None,
+        include_source_url: bool = False,
     ) -> Path:
         doc_type = "doc" if doc_type == "docs" else self._WIKI_TYPE_MAP.get(doc_type, doc_type)
         url = url or self._import_doc_url(plan, doc_type, token)
@@ -1218,6 +1303,14 @@ class FeishuAccessor(DataAccessor):
             feishu_access_token=feishu_access_token,
             media_download_extras=doc.media_download_extras,
         )
+        if include_source_url:
+            markdown = self._prepend_source_frontmatter(
+                markdown,
+                source_url=url,
+                title=title or doc.title,
+                doc_type=doc.doc_type,
+                token=doc.token,
+            )
         plan.account_download(len(markdown.encode("utf-8")) + sum(map(len, images.values())))
         path.write_text(markdown, encoding="utf-8")
         for rel_path, content in images.items():
@@ -1241,6 +1334,7 @@ class FeishuAccessor(DataAccessor):
         max_nodes_state: Optional[list[int]] = None,
         max_nodes: int = 5000,
         plan: Optional[FeishuImportPlan] = None,
+        include_source_url: bool = False,
     ) -> Path:
         """Expand a Feishu Wiki node tree into a local directory tree."""
         plan = (
@@ -1321,6 +1415,7 @@ class FeishuAccessor(DataAccessor):
                     content_dir,
                     plan=plan,
                     feishu_access_token=feishu_access_token,
+                    include_source_url=include_source_url,
                 )
             except Exception as exc:
                 self._record_skipped_wiki_node(
@@ -1346,12 +1441,126 @@ class FeishuAccessor(DataAccessor):
                     max_depth=max_depth,
                     max_nodes_state=state,
                     max_nodes=max_nodes,
+                    include_source_url=include_source_url,
                 )
                 if state[0] > max_nodes:
                     break
             return content_dir if needs_directory else content_path or target_dir
         finally:
             seen.discard(node.wiki_node_token)
+
+    def _should_include_source_url(self, options: Optional[Dict[str, Any]] = None) -> bool:
+        if options and "feishu_include_source_url" in options and options["feishu_include_source_url"] is not None:
+            return bool(options["feishu_include_source_url"])
+        return bool(getattr(self._get_config(), "include_source_url", False))
+
+    @staticmethod
+    def _prepend_source_frontmatter(
+        markdown: str,
+        *,
+        source_url: str,
+        title: str = "",
+        doc_type: str = "",
+        token: str = "",
+    ) -> str:
+        url = (source_url or "").strip()
+        if not url:
+            return markdown
+        if markdown.startswith("---\n") or markdown.startswith("---\r\n"):
+            return markdown
+        lines = ["---", f"source_url: {json.dumps(url, ensure_ascii=False)}"]
+        if title:
+            lines.append(f"feishu_title: {json.dumps(str(title), ensure_ascii=False)}")
+        if doc_type:
+            lines.append(f"feishu_doc_type: {json.dumps(str(doc_type), ensure_ascii=False)}")
+        if token:
+            lines.append(f"feishu_token: {json.dumps(str(token), ensure_ascii=False)}")
+        lines.append("---")
+        return "\n".join(lines) + "\n\n" + markdown
+
+    def _fetch_wiki_space_name(
+        self,
+        space_id: str,
+        *,
+        feishu_access_token: Optional[str] = None,
+    ) -> str:
+        import lark_oapi as lark
+
+        client = self._get_client(use_user_token=bool(feishu_access_token))
+        token_type = (
+            lark.AccessTokenType.USER if feishu_access_token else lark.AccessTokenType.TENANT
+        )
+        raw_req = (
+            lark.BaseRequest.builder()
+            .http_method(lark.HttpMethod.GET)
+            .uri(f"/open-apis/wiki/v2/spaces/{space_id}")
+            .token_types({token_type})
+            .build()
+        )
+        response = self._call_api(client.request, raw_req, feishu_access_token)
+        if not response.success():
+            _raise_from_lark_response(
+                response,
+                operation=f"get Wiki space {space_id}",
+                resource=space_id,
+            )
+        data = self._raw_response_data(response)
+        space = _getattr_safe(data, "space", None)
+        name = _getattr_safe(space, "name", None)
+        return str(name).strip() if name and str(name).strip() else space_id
+
+    async def _materialize_wiki_space(
+        self,
+        space_id: str,
+        space_title: str,
+        target_dir: Path,
+        *,
+        feishu_access_token: Optional[str] = None,
+        skipped_items: Optional[list[dict[str, Any]]] = None,
+        strict: bool = False,
+        max_depth: int = 20,
+        max_nodes: int = 5000,
+        plan: Optional[FeishuImportPlan] = None,
+        include_source_url: bool = False,
+    ) -> Path:
+        plan = (
+            plan
+            if plan is not None
+            else FeishuImportPlan(target_dir, max_nodes=max_nodes, max_depth=max_depth)
+        )
+        space_dir = self._unique_child_path(
+            target_dir,
+            _safe_path_segment(space_title or space_id, fallback=space_id),
+            plan.reserved,
+        )
+        space_dir.mkdir(parents=True, exist_ok=True)
+        top_nodes = await asyncio.to_thread(
+            self._list_wiki_node_children,
+            space_id,
+            "",
+            max_items=max_nodes,
+            feishu_access_token=feishu_access_token,
+        )
+        visited: set[str] = set()
+        state = [0]
+        for child in sorted(top_nodes, key=lambda node: node.wiki_node_token):
+            await self._materialize_wiki_tree_node(
+                child,
+                space_dir,
+                plan=plan,
+                feishu_access_token=feishu_access_token,
+                skipped_items=skipped_items,
+                strict=strict,
+                visited=visited,
+                depth=0,
+                max_depth=max_depth,
+                max_nodes_state=state,
+                max_nodes=max_nodes,
+                include_source_url=include_source_url,
+            )
+            if state[0] > max_nodes:
+                break
+        return space_dir
 
     async def _write_wiki_node_content(
         self,
@@ -1360,6 +1569,7 @@ class FeishuAccessor(DataAccessor):
         *,
         feishu_access_token: Optional[str] = None,
         plan: Optional[FeishuImportPlan] = None,
+        include_source_url: bool = False,
     ) -> Optional[Path]:
         if not node.obj_type or not node.obj_token:
             return None
@@ -1372,6 +1582,7 @@ class FeishuAccessor(DataAccessor):
             target_dir,
             plan,
             feishu_access_token=feishu_access_token,
+            include_source_url=include_source_url,
         )
 
     @staticmethod
@@ -2481,7 +2692,8 @@ class FeishuAccessor(DataAccessor):
             .token_types({token_type})
             .build()
         )
-        raw_req.add_query("parent_node_token", parent_node_token)
+        if parent_node_token:
+            raw_req.add_query("parent_node_token", parent_node_token)
         raw_req.add_query("page_size", page_size)
         if page_token:
             raw_req.add_query("page_token", page_token)
@@ -3011,8 +3223,10 @@ class FeishuAccessor(DataAccessor):
             detail = getattr(raw_resp, "msg", "") or f"HTTP {http_status}"
             if http_status == 403:
                 detail = f"{detail} (missing Feishu permission docs:document.media:download)"
-            logger.info(
-                "Image download rejected; omitting image",
+            log_fn = logger.warning if http_status == 403 else logger.info
+            log_fn(
+                "Image download rejected; omitting image: %s",
+                detail,
                 extra=safe_log_fields(
                     {
                         "error_code": str(getattr(raw_resp, "code", "")),
@@ -3602,7 +3816,60 @@ class FeishuAccessor(DataAccessor):
 
         data = json.loads(response.raw.content)
         values = data.get("data", {}).get("valueRange", {}).get("values", [])
-        return [[str(cell) if cell is not None else "" for cell in row] for row in values]
+        formatted = [[self._format_sheet_cell(cell) for cell in row] for row in values]
+        return self._trim_sheet_rows(formatted)
+
+    @classmethod
+    def _format_sheet_cell(cls, cell: Any) -> str:
+        """Normalize Feishu sheet cell values, including @mention dicts and rich-text segments."""
+        if cell is None:
+            return ""
+        if isinstance(cell, str):
+            return cell
+        if isinstance(cell, (int, float, bool)):
+            return str(cell)
+        if isinstance(cell, dict):
+            cell_type = str(cell.get("type") or "").lower()
+            category = str(cell.get("category") or "").lower()
+            if cell_type == "mention" or category == "at-user-block":
+                text = cell.get("text") or cell.get("name") or cell.get("en_name") or ""
+                return str(text)
+            if "text" in cell and cell.get("text") is not None:
+                text = str(cell.get("text"))
+                link = cell.get("link")
+                if (
+                    isinstance(link, str)
+                    and link
+                    and link != text
+                    and cell_type == "url"
+                ):
+                    return f"[{text}]({link})"
+                return text
+            if "name" in cell and cell.get("name") is not None:
+                return str(cell.get("name"))
+            return str(cell)
+        if isinstance(cell, list):
+            return "".join(cls._format_sheet_cell(part) for part in cell)
+        return str(cell)
+
+    @staticmethod
+    def _trim_sheet_rows(rows: List[List[str]]) -> List[List[str]]:
+        """Trim trailing completely empty rows and trailing completely empty columns."""
+        trimmed = list(rows)
+        while trimmed and all(not str(cell).strip() for cell in trimmed[-1]):
+            trimmed.pop()
+        if not trimmed:
+            return []
+        max_col = 0
+        for row in trimmed:
+            for idx in range(len(row) - 1, -1, -1):
+                if str(row[idx]).strip():
+                    if idx + 1 > max_col:
+                        max_col = idx + 1
+                    break
+        if max_col == 0:
+            return []
+        return [row[:max_col] + [""] * max(0, max_col - len(row)) for row in trimmed]
 
     @staticmethod
     def _col_number_to_letter(number: int) -> str:

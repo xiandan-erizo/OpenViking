@@ -594,6 +594,52 @@ class TextEmbeddingHandler(DequeueHandlerBase):
         )
 
     @staticmethod
+    def _resolve_non_empty_embedding_input(
+        embedding_msg: EmbeddingMsg,
+    ) -> Optional[str | List[Any]]:
+        """Ensure text sent to embedding providers is non-empty.
+
+        Scanned PDFs or blank files under ``vectors_only`` can yield an empty
+        string which OpenAI-compatible embedding providers reject with HTTP 400.
+        Fall back to the document name/URI basename so the item remains
+        searchable by filename, or return ``None`` if no fallback exists.
+        """
+        msg = embedding_msg.message
+        if isinstance(msg, str):
+            if msg.strip():
+                return msg
+        elif isinstance(msg, list):
+            has_content = False
+            for item in msg:
+                if isinstance(item, str) and item.strip():
+                    has_content = True
+                    break
+                if isinstance(item, dict):
+                    if item.get("type") in {"image", "image_url", "video", "audio"}:
+                        has_content = True
+                        break
+                    text_val = item.get("text")
+                    if isinstance(text_val, str) and text_val.strip():
+                        has_content = True
+                        break
+            if has_content:
+                return msg
+        else:
+            return None
+
+        ctx_data = embedding_msg.context_data if isinstance(embedding_msg.context_data, dict) else {}
+        for field in ("name", "abstract", "description"):
+            val = ctx_data.get(field)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        uri = ctx_data.get("uri")
+        if isinstance(uri, str) and uri.strip():
+            tail = uri.rstrip("/").rsplit("/", 1)[-1].strip()
+            if tail:
+                return tail
+        return None
+
+    @staticmethod
     def _embedding_uri(embedding_msg: Optional[EmbeddingMsg]) -> Optional[str]:
         if embedding_msg is None:
             return None
@@ -805,6 +851,15 @@ class TextEmbeddingHandler(DequeueHandlerBase):
                     self._merge_request_stats(queue_stats_id, processed=1)
                     return ProcessResult.success(delivery)
 
+                embed_input = self._resolve_non_empty_embedding_input(embedding_msg)
+                if embed_input is None:
+                    logger.info(
+                        "Skipping empty embedding input context=%s",
+                        self._embedding_delivery_log_context(embedding_msg),
+                    )
+                    self._merge_request_stats(queue_stats_id, processed=1)
+                    return ProcessResult.success(delivery)
+
                 # Circuit breaker: if API is known-broken, re-enqueue and wait
                 provider = self._embedding_provider
                 if provider is None:
@@ -837,7 +892,7 @@ class TextEmbeddingHandler(DequeueHandlerBase):
                         ):
                             result = await embed_compat(
                                 embedder,
-                                embedding_msg.message,
+                                embed_input,
                                 is_query=False,
                             )
                         self._breaker_open_last_log_at.pop(account_id, None)

@@ -25,7 +25,7 @@ from openviking.core.index_metadata import (
     file_size_from_metadata,
     merge_index_metadata,
 )
-from openviking.models.embedder.base import embed_compat
+from openviking.models.embedder.base import embed_compat, embedder_supports_multimodal
 from openviking.models.model_error import UNKNOWN_BRIEF, ModelErrorKind, brief_for, model_error_kind
 from openviking.observability.log_safety import safe_log_fields, safe_uri_for_log
 from openviking.server.error_mapping import map_upstream_model_error
@@ -635,16 +635,25 @@ class TextEmbeddingHandler(DequeueHandlerBase):
         else:
             return None
 
-        ctx_data = embedding_msg.context_data if isinstance(embedding_msg.context_data, dict) else {}
-        for field in ("name", "abstract", "description"):
-            val = ctx_data.get(field)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
+        ctx_data = (
+            embedding_msg.context_data if isinstance(embedding_msg.context_data, dict) else {}
+        )
+        name = ctx_data.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
         uri = ctx_data.get("uri")
         if isinstance(uri, str) and uri.strip():
             tail = uri.rstrip("/").rsplit("/", 1)[-1].strip()
             if tail:
                 return tail
+        abstract = ctx_data.get("abstract")
+        if isinstance(abstract, str) and abstract.strip():
+            return abstract.strip()
+        description = ctx_data.get("description")
+        if isinstance(description, str):
+            desc = description.strip()
+            if desc and not (desc.startswith("{") and desc.endswith("}")):
+                return desc
         return None
 
     @staticmethod
@@ -865,7 +874,11 @@ class TextEmbeddingHandler(DequeueHandlerBase):
                     raise RuntimeError("Account embedding provider is not initialized")
                 embedder = provider.bind(account_id)
 
-                supports_multimodal = bool(getattr(embedder, "supports_multimodal", False))
+                supports_multimodal = (
+                    await embedder_supports_multimodal(embedder)
+                    if isinstance(embedding_msg.message, list)
+                    else False
+                )
                 embed_input = self._resolve_non_empty_embedding_input(
                     embedding_msg,
                     supports_multimodal=supports_multimodal,

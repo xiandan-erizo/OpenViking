@@ -595,6 +595,7 @@ class FeishuAccessor(DataAccessor):
                 )
                 plan = self._new_import_plan(temp_dir, kwargs)
                 plan.source_url = source_str
+                include_source_url = self._should_include_source_url(kwargs)
                 skipped_items: list[dict[str, Any]] = []
                 folder_name = await asyncio.to_thread(
                     self._drive_folder_display_name,
@@ -609,6 +610,7 @@ class FeishuAccessor(DataAccessor):
                         skipped_items=skipped_items,
                         strict=bool(kwargs.get("strict", False)),
                         plan=plan,
+                        include_source_url=include_source_url,
                     )
                 except BaseException:
                     shutil.rmtree(temp_dir, ignore_errors=True)
@@ -628,6 +630,7 @@ class FeishuAccessor(DataAccessor):
                         "feishu_token": token,
                         "original_filename": _safe_path_segment(folder_name, fallback=token),
                         "feishu_folder_skipped_items": skipped_items,
+                        "feishu_include_source_url": include_source_url,
                     },
                     is_temporary=True,
                 )
@@ -670,8 +673,6 @@ class FeishuAccessor(DataAccessor):
                 if not root_dir.exists():
                     root_dir = temp_dir
                 plan.root = root_dir if root_dir.is_dir() else root_dir.parent
-                if include_source_url and root_dir.is_dir():
-                    self._write_source_url_manifest(root_dir, plan)
                 if skipped_items:
                     logger.info(
                         "Wiki space import incomplete skipped=%d degraded=true", len(skipped_items)
@@ -690,8 +691,10 @@ class FeishuAccessor(DataAccessor):
                         "_cleanup_path": str(temp_dir),
                         "wiki_resolved": True,
                         "feishu_wiki_space_id": token,
-                        "feishu_wiki_skipped_items": skipped_items,
+                        "feishu_folder_skipped_items": skipped_items,
+                        "feishu_include_source_url": include_source_url,
                     },
+                    is_temporary=True,
                 )
 
             if doc_type == "wiki" and recursive_wiki(kwargs):
@@ -754,6 +757,7 @@ class FeishuAccessor(DataAccessor):
                         "_cleanup_path": str(temp_dir),
                         "wiki_resolved": True,
                         "feishu_folder_skipped_items": skipped_items,
+                        "feishu_include_source_url": include_source_url,
                     },
                     is_temporary=True,
                 )
@@ -1134,7 +1138,11 @@ class FeishuAccessor(DataAccessor):
             raise ValueError(f"Cannot parse Feishu URL: {url}")
         if len(path_parts) >= 3 and path_parts[:2] == ["drive", "folder"]:
             return "folder", path_parts[2]
-        if len(path_parts) >= 3 and path_parts[0] == "wiki" and path_parts[1] in {"space", "settings"}:
+        if (
+            len(path_parts) >= 3
+            and path_parts[0] == "wiki"
+            and path_parts[1] in {"space", "settings"}
+        ):
             return "wiki_space", path_parts[2]
         if path_parts[0] == "file":
             return "file", path_parts[1]
@@ -1169,6 +1177,7 @@ class FeishuAccessor(DataAccessor):
         strict: bool = False,
         plan: Optional[FeishuImportPlan] = None,
         depth: int = 0,
+        include_source_url: bool = False,
     ) -> None:
         plan = plan if plan is not None else FeishuImportPlan(target_dir)
         seen = _seen if _seen is not None else set()
@@ -1203,6 +1212,7 @@ class FeishuAccessor(DataAccessor):
                             strict=strict,
                             plan=plan,
                             depth=depth + 1,
+                            include_source_url=include_source_url,
                         )
                     else:
                         plan.visit(depth + 1)
@@ -1217,6 +1227,7 @@ class FeishuAccessor(DataAccessor):
                             target_dir,
                             plan,
                             feishu_access_token=feishu_access_token,
+                            include_source_url=include_source_url,
                         )
                 except Exception as exc:
                     self._record_skipped_drive_item(
@@ -1452,8 +1463,12 @@ class FeishuAccessor(DataAccessor):
             seen.discard(node.wiki_node_token)
 
     def _should_include_source_url(self, options: Optional[Dict[str, Any]] = None) -> bool:
-        if options and "feishu_include_source_url" in options and options["feishu_include_source_url"] is not None:
-            return bool(options["feishu_include_source_url"])
+        if options and "feishu_include_source_url" in options:
+            value = options["feishu_include_source_url"]
+            if value is not None:
+                if not isinstance(value, bool):
+                    raise InvalidArgumentError("feishu_include_source_url must be a boolean")
+                return value
         return bool(getattr(self._get_config(), "include_source_url", False))
 
     @staticmethod
@@ -1480,20 +1495,28 @@ class FeishuAccessor(DataAccessor):
         lines.append("---")
         return "\n".join(lines) + "\n\n" + markdown
 
-
     @staticmethod
     def _write_source_url_manifest(
         root_dir: Path,
-        plan: FeishuImportPlan,
+        plan_or_entries: Any,
     ) -> Optional[Path]:
-        """Write a Markdown manifest mapping every imported file to its original Feishu URL.
+        """Write a Markdown manifest mapping included imported files to their Feishu URLs.
 
         Markdown exports carry ``source_url`` in YAML frontmatter, while binary
         files (PDF/DOCX/etc.) cannot carry YAML frontmatter. Emitting
-        ``_feishu_sources.md`` in the imported root ensures downstream Compile
-        and agents can always look up the exact Feishu link for every file.
+        ``_feishu_sources.md`` after directory filtering ensures downstream
+        Compile and agents can look up exact Feishu links without leaking
+        excluded files.
         """
-        if not root_dir.is_dir() or not plan.entries:
+        entries = (
+            plan_or_entries.entries
+            if isinstance(plan_or_entries, FeishuImportPlan)
+            else list(plan_or_entries or ())
+        )
+        if not root_dir.is_dir() or not entries:
+            return None
+        manifest_path = root_dir / "_feishu_sources.md"
+        if manifest_path.exists():
             return None
         resolved_root = root_dir.resolve()
         lines = [
@@ -1503,7 +1526,7 @@ class FeishuAccessor(DataAccessor):
             "| --- | --- | --- |",
         ]
         rows = 0
-        for entry in plan.entries:
+        for entry in entries:
             if not entry.url:
                 continue
             try:
@@ -1516,9 +1539,9 @@ class FeishuAccessor(DataAccessor):
             rows += 1
         if rows == 0:
             return None
-        manifest_path = root_dir / "_feishu_sources.md"
         manifest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return manifest_path
+
     def _fetch_wiki_space_name(
         self,
         space_id: str,
@@ -3261,24 +3284,28 @@ class FeishuAccessor(DataAccessor):
         if not raw_resp.success():
             raw = getattr(raw_resp, "raw", None)
             http_status = getattr(raw, "status_code", None)
-            detail = getattr(raw_resp, "msg", "") or f"HTTP {http_status}"
             if http_status == 403:
-                detail = (
-                    f"{detail} (missing Feishu permission docs:document.media:download, "
-                    "or document copy/export restriction for read-only app)"
+                logger.info(
+                    "image download forbidden; omitting image (check docs:document.media:download or document export permission)",
+                    extra=safe_log_fields(
+                        {
+                            "error_code": str(getattr(raw_resp, "code", "") or "FORBIDDEN"),
+                            "http_status_code": http_status,
+                            "degraded": True,
+                        }
+                    ),
                 )
-            log_fn = logger.warning if http_status == 403 else logger.info
-            log_fn(
-                "Image download rejected; omitting image: %s",
-                detail,
-                extra=safe_log_fields(
-                    {
-                        "error_code": str(getattr(raw_resp, "code", "")),
-                        "http_status_code": http_status,
-                        "degraded": True,
-                    }
-                ),
-            )
+            else:
+                logger.info(
+                    "image download rejected; omitting image",
+                    extra=safe_log_fields(
+                        {
+                            "error_code": str(getattr(raw_resp, "code", "")),
+                            "http_status_code": http_status,
+                            "degraded": True,
+                        }
+                    ),
+                )
             return None
 
         raw = getattr(raw_resp, "raw", None)
@@ -3884,12 +3911,7 @@ class FeishuAccessor(DataAccessor):
             if "text" in cell and cell.get("text") is not None:
                 text = str(cell.get("text"))
                 link = cell.get("link")
-                if (
-                    isinstance(link, str)
-                    and link
-                    and link != text
-                    and cell_type == "url"
-                ):
+                if isinstance(link, str) and link and link != text and cell_type == "url":
                     return f"[{text}]({link})"
                 return text
             if "name" in cell and cell.get("name") is not None:

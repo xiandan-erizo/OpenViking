@@ -1,293 +1,80 @@
-"""Unit tests for Feishu import fixes:
-1. Sheet cell formatting (@mention / rich-text) and trailing empty row/col trimming
-2. Source URL YAML frontmatter preservation (config + per-call arg)
-3. Whole Wiki space recursive import (/wiki/space/<id> and /wiki/settings/<id>)
-4. Actionable 403 warning logging for embedded image download
-5. Empty/whitespace embedding input fallback in TextEmbeddingHandler
-"""
+"""Regression tests for Feishu import, table formatting, and empty embedding fixes."""
 
 from __future__ import annotations
 
-import json
-import logging
+import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
-from openviking.parse.accessors.feishu_accessor import FeishuAccessor, _FeishuWikiTreeNode
+from openviking.parse.accessors import feishu_accessor as feishu_accessor_mod
+from openviking.parse.accessors.feishu_accessor import (
+    FeishuAccessor,
+    FeishuDocument,
+    _FeishuWikiTreeNode,
+)
+from openviking.parse.base import format_table_to_markdown
+from openviking.parse.feishu_import import FeishuImportPlan
+from openviking.parse.parsers.directory import DirectoryParser
+from openviking.parse.understanding_api import UnderstandingAPI
 from openviking.storage.collection_schemas import TextEmbeddingHandler
 from openviking.storage.queuefs.embedding_msg import EmbeddingMsg
+from openviking_cli.exceptions import InvalidArgumentError
 from openviking_cli.utils.config.parser_config import FeishuConfig
 
 
-def _make_accessor(config: FeishuConfig | None = None) -> FeishuAccessor:
+def _make_accessor(cfg: FeishuConfig | None = None) -> FeishuAccessor:
     accessor = FeishuAccessor()
-    return accessor._new_operation(
-        "https://example.feishu.cn/wiki/test",
-        config=config or FeishuConfig(app_id="cli_test", app_secret="sec_test", download_images=False),
+    accessor._get_config = lambda: cfg or FeishuConfig(app_id="cli_test", app_secret="sec_test")
+    return accessor
+
+
+def test_format_sheet_cell_and_trim_empty_rows_and_cols():
+    assert FeishuAccessor._format_sheet_cell(None) == ""
+    assert FeishuAccessor._format_sheet_cell([{"type": "mention", "text": "@吉祥"}]) == "@吉祥"
+    assert (
+        FeishuAccessor._format_sheet_cell(
+            [{"type": "text", "text": "负责人："}, {"type": "mention", "text": "@张群华"}]
+        )
+        == "负责人：@张群华"
+    )
+    assert (
+        FeishuAccessor._format_sheet_cell(
+            {"type": "url", "text": "安全文档", "link": "https://example.com"}
+        )
+        == "[安全文档](https://example.com)"
     )
 
-
-def test_sheet_cell_formatting_and_trailing_empty_trimming():
-    raw_rows = [
-        ["业务域", "负责人", None, "", ""],
-        [
-            "费控",
-            {
-                "category": "at-user-block",
-                "en_name": "吉祥",
-                "name": "吉祥",
-                "text": "@吉祥",
-                "type": "mention",
-            },
-            None,
-            None,
-            None,
-        ],
-        [
-            "数科",
-            [
-                {"type": "text", "text": "主责: "},
-                {"type": "mention", "text": "@张伟", "name": "张伟"},
-            ],
-            "",
-            "",
-            "",
-        ],
-        ["", "", "", "", ""],
-        [None, None, None, None, None],
+    rows = [
+        ["业务域", "负责人", "", ""],
+        ["", "   ", "", ""],
+        ["费控", "@吉祥", "", ""],
+        ["安全", "@张群华", "", ""],
+        ["", "", "", ""],
     ]
-    formatted = [[FeishuAccessor._format_sheet_cell(c) for c in r] for r in raw_rows]
-    trimmed = FeishuAccessor._trim_sheet_rows(formatted)
-
-    assert trimmed == [
+    assert FeishuAccessor._trim_sheet_rows(rows) == [
         ["业务域", "负责人"],
         ["费控", "@吉祥"],
-        ["数科", "主责: @张伟"],
+        ["安全", "@张群华"],
     ]
 
 
-def test_sheet_trimming_keeps_interior_empty_columns():
-    rows = [
-        ["name", "", "amount", "", ""],
-        ["Rent", "", "100", "", ""],
-        ["", "", "", "", ""],
-    ]
-    assert FeishuAccessor._trim_sheet_rows(rows) == [
-        ["name", "", "amount"],
-        ["Rent", "", "100"],
-    ]
+def test_format_table_to_markdown_compact_and_empty_edge_cases():
+    # Empty rows / empty columns do not raise ValueError
+    assert format_table_to_markdown([]) == ""
+    assert format_table_to_markdown([[]]) == ""
+    assert format_table_to_markdown([[], []]) == ""
 
-
-def test_parse_feishu_url_supports_wiki_space_and_settings():
-    assert FeishuAccessor._parse_feishu_url(
-        "https://xcn4e0le81w4.feishu.cn/wiki/space/7719783817887730690"
-    ) == ("wiki_space", "7719783817887730690")
-    assert FeishuAccessor._parse_feishu_url(
-        "https://xcn4e0le81w4.feishu.cn/wiki/settings/7719783817887730690"
-    ) == ("wiki_space", "7719783817887730690")
-    assert FeishuAccessor._parse_feishu_url(
-        "https://xcn4e0le81w4.feishu.cn/wiki/O5itwRG9ki1eOhkavQpcbYR3nbd"
-    ) == ("wiki", "O5itwRG9ki1eOhkavQpcbYR3nbd")
-
-
-def test_prepend_source_frontmatter_and_idempotency():
-    md = FeishuAccessor._prepend_source_frontmatter(
-        "# 合思费控基本信息\n\nbody",
-        source_url="https://xcn4e0le81w4.feishu.cn/wiki/UNd6wzw7oiotNxkpnuzczB5untc",
-        title="合思费控基本信息",
-        doc_type="docx",
-        token="doxcn123",
+    # Small table preserves column alignment
+    small = format_table_to_markdown(
+        [["name", "", "amount"], ["Rent | Fees\nQ1", "", "1"]],
+        has_header=True,
     )
-    assert md.startswith("---\n")
-    assert 'source_url: "https://xcn4e0le81w4.feishu.cn/wiki/UNd6wzw7oiotNxkpnuzczB5untc"' in md
-    assert 'feishu_title: "合思费控基本信息"' in md
-    # Idempotent if frontmatter already exists
-    assert (
-        FeishuAccessor._prepend_source_frontmatter(
-            md,
-            source_url="https://other.feishu.cn/wiki/xxx",
-        )
-        == md
-    )
+    assert "| ------------------ | --- | ------ |" in small
 
-
-@pytest.mark.asyncio
-async def test_wiki_space_recursive_import_with_source_url_frontmatter(monkeypatch):
-    cfg = FeishuConfig(
-        app_id="cli_test",
-        app_secret="sec_test",
-        download_images=False,
-        include_source_url=True,
-    )
-    accessor = _make_accessor(cfg)
-    monkeypatch.setattr(accessor, "_fetch_wiki_space_name", lambda sid, **k: "对客技术资料库")
-
-    def fake_children(space_id, parent_token, **kwargs):
-        if parent_token == "":
-            return [
-                _FeishuWikiTreeNode(
-                    wiki_node_token="tok_ops",
-                    space_id=space_id,
-                    title="运维",
-                    obj_type="docx",
-                    obj_token="doc_ops",
-                ),
-                _FeishuWikiTreeNode(
-                    wiki_node_token="tok_sec",
-                    space_id=space_id,
-                    title="安全",
-                    obj_type="docx",
-                    obj_token="doc_sec",
-                ),
-            ]
-        return []
-
-    monkeypatch.setattr(accessor, "_list_wiki_node_children", fake_children)
-
-    async def fake_fetch(url, **kwargs):
-        tok = url.rsplit("/", 1)[-1]
-        return SimpleNamespace(
-            markdown_content=f"# Body {tok}",
-            title=f"Title {tok}",
-            doc_type="docx",
-            token=tok,
-            meta={},
-            media_download_extras={},
-        )
-
-    monkeypatch.setattr(accessor, "_fetch_document", fake_fetch)
-
-    res = await accessor.access(
-        "https://xcn4e0le81w4.feishu.cn/wiki/space/7719783817887730690",
-        feishu_config=cfg,
-    )
-    try:
-        assert res.meta["feishu_doc_type"] == "wiki_space"
-        assert res.meta["feishu_wiki_space_id"] == "7719783817887730690"
-        ops_md = (res.path / "运维.md").read_text(encoding="utf-8")
-        sec_md = (res.path / "安全.md").read_text(encoding="utf-8")
-        assert 'source_url: "https://xcn4e0le81w4.feishu.cn/wiki/tok_ops"' in ops_md
-        assert "# Body doc_ops" in ops_md
-        assert 'source_url: "https://xcn4e0le81w4.feishu.cn/wiki/tok_sec"' in sec_md
-    finally:
-        import shutil
-        shutil.rmtree(res.meta["_cleanup_path"], ignore_errors=True)
-
-
-def test_download_image_logs_warning_detail_on_403(monkeypatch, caplog):
-    accessor = _make_accessor(FeishuConfig(app_id="cli_test", app_secret="sec_test", download_images=True))
-    fake_client = SimpleNamespace(request=MagicMock())
-    monkeypatch.setattr(accessor, "_get_client", lambda **k: fake_client)
-    fake_resp = SimpleNamespace(
-        success=lambda: False,
-        code=99991672,
-        msg="Forbidden",
-        raw=SimpleNamespace(status_code=403, content=b""),
-    )
-    monkeypatch.setattr(accessor, "_call_api", lambda *a, **k: fake_resp)
-
-    with caplog.at_level(logging.WARNING):
-        result = accessor._download_image("img_tok_403")
-    assert result is None
-    assert "docs:document.media:download" in caplog.text
-
-
-def test_resolve_non_empty_embedding_input_fallbacks():
-    # Normal non-empty string passes through untouched
-    msg_ok = EmbeddingMsg(
-        message="hello world",
-        context_data={"account_id": "default", "uri": "viking://resources/a.md", "name": "a.md"},
-    )
-    assert TextEmbeddingHandler._resolve_non_empty_embedding_input(msg_ok) == "hello world"
-
-    # Empty string (e.g., scanned PDF under vectors_only) falls back to name
-    msg_scanned = EmbeddingMsg(
-        message="   \n\t ",
-        context_data={
-            "account_id": "default",
-            "uri": "viking://resources/资质/【盖章版】渗透报告.pdf",
-            "name": "【盖章版】渗透报告.pdf",
-        },
-    )
-    assert (
-        TextEmbeddingHandler._resolve_non_empty_embedding_input(msg_scanned)
-        == "【盖章版】渗透报告.pdf"
-    )
-
-    # Empty string with no name falls back to URI basename
-    msg_uri_only = EmbeddingMsg(
-        message="",
-        context_data={"account_id": "default", "uri": "viking://resources/安全/网络架构图.pdf"},
-    )
-    assert TextEmbeddingHandler._resolve_non_empty_embedding_input(msg_uri_only) == "网络架构图.pdf"
-
-    # Empty string with empty context_data returns None (skip cleanly)
-    msg_none = EmbeddingMsg(message="", context_data={"account_id": "default"})
-    assert TextEmbeddingHandler._resolve_non_empty_embedding_input(msg_none) is None
-
-    # List containing an image block stays intact
-    img_payload = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}]
-    msg_img = EmbeddingMsg(message=img_payload, context_data={"account_id": "default"})
-    assert TextEmbeddingHandler._resolve_non_empty_embedding_input(msg_img) == img_payload
-
-
-def test_image_only_embedding_input_falls_back_for_text_only_embedder():
-    msg = EmbeddingMsg(
-        message=[{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
-        context_data={
-            "account_id": "AIRS-PROD",
-            "name": "page1_img5.png",
-            "uri": "viking://resources/对客技术资料库/安全/网络架构图/page1_img5.png",
-        },
-    )
-    assert (
-        TextEmbeddingHandler._resolve_non_empty_embedding_input(
-            msg, supports_multimodal=False
-        )
-        == "page1_img5.png"
-    )
-    assert (
-        TextEmbeddingHandler._resolve_non_empty_embedding_input(
-            msg, supports_multimodal=True
-        )
-        == msg.message
-    )
-
-
-def test_write_source_url_manifest(tmp_path):
-    from openviking.parse.feishu_import import FeishuImportPlan
-
-    root = tmp_path / "对客技术资料库"
-    pdf = root / "资质" / "渗透报告.pdf"
-    pdf.parent.mkdir(parents=True, exist_ok=True)
-    pdf.write_bytes(b"%PDF-1.4")
-    plan = FeishuImportPlan(root=root)
-    plan.add(pdf, "https://xcn4e0le81w4.feishu.cn/wiki/Abc123", "tok1", "file")
-    manifest = FeishuAccessor._write_source_url_manifest(root, plan)
-    assert manifest == root / "_feishu_sources.md"
-    content = manifest.read_text(encoding="utf-8")
-    assert "| 资质/渗透报告.pdf | file | https://xcn4e0le81w4.feishu.cn/wiki/Abc123 |" in content
-
-
-def test_trim_sheet_rows_drops_interior_empty_rows():
-    rows = [
-        ["标签", "问题", ""],
-        ["", "   ", ""],
-        ["费控", "卡单", ""],
-        ["", "", ""],
-    ]
-    assert FeishuAccessor._trim_sheet_rows(rows) == [
-        ["标签", "问题"],
-        ["费控", "卡单"],
-    ]
-
-
-def test_format_table_to_markdown_compact_for_wide_prose_columns():
-    from openviking.parse.base import format_table_to_markdown
-
-    long_answer = "解决方案" * 30  # 120 chars > 40
+    # Wide prose column uses compact layout without hundreds of trailing spaces
+    long_answer = "解决方案" * 30
     md = format_table_to_markdown(
         [["标签", "解决方案"], ["费控", "短答"], ["费控", long_answer]],
         has_header=True,
@@ -297,3 +84,324 @@ def test_format_table_to_markdown_compact_for_wide_prose_columns():
     assert lines[1] == "| --- | --- |"
     assert lines[2] == "| 费控 | 短答 |"
     assert len(lines[2]) < 30
+
+
+def test_parse_wiki_space_urls():
+    assert FeishuAccessor._parse_feishu_url(
+        "https://xcn4e0le81w4.feishu.cn/wiki/space/7719783817887730690"
+    ) == ("wiki_space", "7719783817887730690")
+    assert FeishuAccessor._parse_feishu_url(
+        "https://xcn4e0le81w4.feishu.cn/wiki/settings/7719783817887730690?tab=members"
+    ) == ("wiki_space", "7719783817887730690")
+
+
+def test_should_include_source_url_strict_boolean():
+    accessor = _make_accessor(FeishuConfig(app_id="cli_test", app_secret="sec_test"))
+    assert accessor._should_include_source_url({"feishu_include_source_url": True}) is True
+    assert accessor._should_include_source_url({"feishu_include_source_url": False}) is False
+    assert accessor._should_include_source_url({"feishu_include_source_url": None}) is False
+    for bad in ("false", "0", "true", 1, 0):
+        with pytest.raises(InvalidArgumentError):
+            accessor._should_include_source_url({"feishu_include_source_url": bad})
+
+
+def test_understanding_api_rejects_direct_submit_for_wiki_space():
+    for url in (
+        "https://xcn4e0le81w4.feishu.cn/wiki/space/7719783817887730690",
+        "https://xcn4e0le81w4.feishu.cn/wiki/settings/7719783817887730690",
+    ):
+        assert (
+            UnderstandingAPI.can_submit_url_directly(
+                url,
+                lark_file={"user_access_token": "u-token"},
+            )
+            is False
+        )
+
+
+def test_wiki_space_partial_failure_reports_folder_skipped_items_and_is_temporary(monkeypatch):
+    accessor = _make_accessor(
+        FeishuConfig(app_id="cli_test", app_secret="sec_test", include_source_url=True)
+    )
+    monkeypatch.setattr(accessor, "_fetch_wiki_space_name", lambda sid, **k: "对客技术资料库")
+    monkeypatch.setattr(
+        accessor,
+        "_list_wiki_node_children",
+        lambda sid, parent, **k: (
+            [
+                _FeishuWikiTreeNode("tok_a", sid, "文档A", "docx", "doc_a"),
+                _FeishuWikiTreeNode("tok_b", sid, "文档B", "docx", "doc_b"),
+            ]
+            if not parent
+            else []
+        ),
+    )
+
+    async def fake_fetch(url, **kwargs):
+        if "doc_b" in url:
+            raise PermissionError("403 forbidden")
+        return FeishuDocument(
+            doc_type="docx",
+            token="doc_a",
+            markdown_content="# 文档A\n\n正文",
+            title="文档A",
+            meta={},
+        )
+
+    monkeypatch.setattr(accessor, "_fetch_document", fake_fetch)
+
+    res = asyncio.run(
+        accessor.access("https://xcn4e0le81w4.feishu.cn/wiki/space/7719783817887730690")
+    )
+    try:
+        assert res.is_temporary is True
+        assert res.meta["feishu_include_source_url"] is True
+        skipped = DirectoryParser._source_skipped_items(res.meta, res.path)
+        assert len(skipped) == 1
+        assert skipped[0]["token"] == "doc_b"
+        assert skipped[0]["status"] == "failed"
+        doc_a_md = (res.path / "文档A.md").read_text(encoding="utf-8")
+        assert 'source_url: "https://xcn4e0le81w4.feishu.cn/wiki/tok_a"' in doc_a_md
+        # Manifest must NOT be written prematurely before directory filtering
+        assert not (res.path / "_feishu_sources.md").exists()
+    finally:
+        res.cleanup()
+
+
+def test_drive_folder_propagates_include_source_url(monkeypatch):
+    accessor = _make_accessor(
+        FeishuConfig(app_id="cli_test", app_secret="sec_test", include_source_url=True)
+    )
+    monkeypatch.setattr(accessor, "_drive_folder_display_name", lambda tok, **k: "共享目录")
+    monkeypatch.setattr(
+        accessor,
+        "_list_drive_folder_children",
+        lambda tok, **k: [
+            {
+                "type": "docx",
+                "token": "doc_folder_1",
+                "name": "说明文档",
+                "url": "https://xcn4e0le81w4.feishu.cn/docx/doc_folder_1",
+            }
+        ],
+    )
+
+    async def fake_fetch(url, **kwargs):
+        return FeishuDocument(
+            doc_type="docx",
+            token="doc_folder_1",
+            markdown_content="# 说明文档\n\n内容",
+            title="说明文档",
+            meta={},
+        )
+
+    monkeypatch.setattr(accessor, "_fetch_document", fake_fetch)
+
+    res = asyncio.run(accessor.access("https://xcn4e0le81w4.feishu.cn/drive/folder/fld_123"))
+    try:
+        assert res.meta["feishu_include_source_url"] is True
+        md = (res.path / "说明文档.md").read_text(encoding="utf-8")
+        assert 'source_url: "https://xcn4e0le81w4.feishu.cn/docx/doc_folder_1"' in md
+    finally:
+        res.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_directory_parser_generates_manifest_after_exclude_filter(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock, patch
+
+    from openviking.parse.parsers.base_parser import BaseParser
+    from openviking_cli.utils.config.open_viking_config import (
+        OpenVikingConfig,
+        OpenVikingConfigSingleton,
+    )
+
+    cfg = OpenVikingConfig()
+    monkeypatch.setattr(OpenVikingConfigSingleton, "_instance", cfg)
+    monkeypatch.setattr("openviking_cli.utils.config.get_openviking_config", lambda: cfg)
+
+    class _FakeFS:
+        def create_temp_uri(self):
+            return "viking://temp/dir_manifest_test"
+
+        async def mkdir(self, path, exist_ok=True, ctx=None):
+            return None
+
+        async def write(self, uri, data, ctx=None):
+            return uri
+
+        async def write_file(self, uri, content, ctx=None):
+            return None
+
+        async def write_file_bytes(self, uri, content, ctx=None):
+            return None
+
+        async def delete_temp(self, uri, ctx=None):
+            return None
+
+    root = tmp_path / "space"
+    root.mkdir()
+    kept = root / "Public.md"
+    excluded = root / "Excluded.md"
+    kept.write_text("# Public\n\nhello", encoding="utf-8")
+    excluded.write_text("# Secret\n\ntop secret", encoding="utf-8")
+
+    plan = FeishuImportPlan(root=root)
+    plan.add(kept, "https://xcn4e0le81w4.feishu.cn/wiki/tok_pub", "tok_pub", "markdown")
+    plan.add(excluded, "https://xcn4e0le81w4.feishu.cn/wiki/tok_sec", "tok_sec", "markdown")
+
+    fake_single = AsyncMock(return_value={"ok": True, "meta": {}, "error": None})
+
+    with (
+        patch.object(BaseParser, "_get_viking_fs", return_value=_FakeFS()),
+        patch.object(DirectoryParser, "_process_single_file", new=fake_single),
+    ):
+        result = await DirectoryParser().parse(
+            str(root),
+            exclude="Excluded.md",
+            _feishu_import_plan=plan,
+            _source_meta={"feishu_include_source_url": True},
+        )
+
+    assert result.success
+    manifest = root / "_feishu_sources.md"
+    assert manifest.exists()
+    content = manifest.read_text(encoding="utf-8")
+    assert "Public.md" in content
+    assert "https://xcn4e0le81w4.feishu.cn/wiki/tok_pub" in content
+    assert "Excluded.md" not in content
+    assert "tok_sec" not in content
+
+
+@pytest.mark.asyncio
+async def test_text_embedding_handler_uses_async_multimodal_on_account_bound_embedder():
+    from openviking.config.embedding import AccountBoundEmbedder
+    from openviking.models.embedder.base import EmbedResult
+    from openviking.storage.queuefs.named_queue import ProcessOutcome
+
+    captured = []
+
+    class FakeMultimodalAccountBound(AccountBoundEmbedder):
+        def __init__(self):
+            pass
+
+        async def supports_multimodal_async(self) -> bool:
+            return True
+
+        async def embed_compatible(self, content, is_query: bool = False):
+            captured.append(content)
+            return EmbedResult(dense_vector=[0.1, 0.2])
+
+    class FakeProvider:
+        def bind(self, account_id: str):
+            return FakeMultimodalAccountBound()
+
+    class FakeVikingDB:
+        has_queue_manager = False
+        is_closing = False
+        uses_content_field = False
+
+        async def account_uses_content_field(self, account_id: str) -> bool:
+            return False
+
+        async def get_strict(self, ids, *, ctx=None):
+            return []
+
+        async def upsert(self, data, *, ctx=None, options=None):
+            return data.get("id") or "rec_1"
+
+    handler = TextEmbeddingHandler(FakeVikingDB(), embedding_provider=FakeProvider())
+    img_payload = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+    msg = EmbeddingMsg(
+        message=img_payload,
+        context_data={
+            "account_id": "AIRS-PROD",
+            "uri": "viking://resources/docs/scan.png",
+            "name": "scan.png",
+            "context_type": "resource",
+        },
+    )
+    res = await handler.on_dequeue({"data": msg.to_json()})
+    assert res.outcome is ProcessOutcome.SUCCESS
+    assert captured == [img_payload]
+
+
+def test_download_image_logs_safe_info_on_403(monkeypatch):
+    accessor = _make_accessor(
+        FeishuConfig(app_id="cli_test", app_secret="sec_test", download_images=True)
+    )
+    fake_client = SimpleNamespace(request=MagicMock())
+    monkeypatch.setattr(accessor, "_get_client", lambda **k: fake_client)
+    fake_resp = SimpleNamespace(
+        success=lambda: False,
+        code=99991672,
+        msg="Upstream raw secret detail",
+        raw=SimpleNamespace(status_code=403, content=b""),
+    )
+    monkeypatch.setattr(accessor, "_call_api", lambda *a, **k: fake_resp)
+
+    logged = []
+    monkeypatch.setattr(
+        feishu_accessor_mod.logger,
+        "info",
+        lambda msg, *args, **kwargs: logged.append((msg, args, kwargs)),
+    )
+
+    result = accessor._download_image("img_tok_403")
+    assert result is None
+    assert len(logged) == 1
+    msg, _args, kwargs = logged[0]
+    assert "docs:document.media:download" in msg
+    assert "Upstream raw secret detail" not in msg
+    assert kwargs["extra"]["http_status_code"] == 403
+    assert kwargs["extra"]["degraded"] is True
+
+
+def test_resolve_non_empty_embedding_input_fallbacks():
+    msg_ok = EmbeddingMsg(
+        message="hello world",
+        context_data={"account_id": "default", "uri": "viking://resources/a.md", "name": "a.md"},
+    )
+    assert TextEmbeddingHandler._resolve_non_empty_embedding_input(msg_ok) == "hello world"
+
+    # Prefer filename / URI basename over serialized JSON metadata in description
+    msg_img_json_desc = EmbeddingMsg(
+        message=[{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}],
+        context_data={
+            "account_id": "default",
+            "uri": "viking://resources/docs/invoice.jpg",
+            "description": '{"file_info":{"size":631}}',
+        },
+    )
+    assert (
+        TextEmbeddingHandler._resolve_non_empty_embedding_input(
+            msg_img_json_desc, supports_multimodal=False
+        )
+        == "invoice.jpg"
+    )
+    assert (
+        TextEmbeddingHandler._resolve_non_empty_embedding_input(
+            msg_img_json_desc, supports_multimodal=True
+        )
+        == msg_img_json_desc.message
+    )
+
+    # Empty string with empty context_data returns None (skip cleanly)
+    msg_none = EmbeddingMsg(message="", context_data={"account_id": "default"})
+    assert TextEmbeddingHandler._resolve_non_empty_embedding_input(msg_none) is None
+
+
+def test_account_bound_embedder_multimodal_capability_used():
+    from openviking.config.embedding import AccountBoundEmbedder
+    from openviking.models.embedder.base import embedder_supports_multimodal
+
+    class FakeAccountBound(AccountBoundEmbedder):
+        def __init__(self):
+            pass
+
+        async def supports_multimodal_async(self) -> bool:
+            return True
+
+    proxy = FakeAccountBound()
+    assert getattr(proxy, "supports_multimodal", False) is False
+    assert asyncio.run(embedder_supports_multimodal(proxy)) is True

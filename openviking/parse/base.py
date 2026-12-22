@@ -60,7 +60,9 @@ def format_table_to_markdown(rows: List[List[str]], has_header: bool = True) -> 
     ]
 
     # Calculate maximum width for each column; a delimiter cell needs at least "---"
-    col_count = max(len(row) for row in rows)
+    col_count = max((len(row) for row in rows), default=0)
+    if col_count == 0:
+        return ""
     col_widths = [3] * col_count
     for row in rows:
         for i, cell in enumerate(row):
@@ -68,7 +70,7 @@ def format_table_to_markdown(rows: List[List[str]], has_header: bool = True) -> 
 
     # Avoid inflating large prose tables with hundreds of trailing spaces per row,
     # which bloats token count and causes line-level chunk fragmentation.
-    compact = max(col_widths) > 40
+    compact = max(col_widths, default=0) > 40
 
     lines = []
     for row_idx, row in enumerate(rows):

@@ -248,6 +248,25 @@ class DirectoryParser(BaseParser):
                     and len(processable_files) > directory_config.max_files
                 ):
                     raise InvalidArgumentError("Feishu directory file limit exceeded")
+                source_meta = kwargs.get("_source_meta")
+                if isinstance(source_meta, dict) and source_meta.get("feishu_include_source_url"):
+                    from openviking.parse.accessors.feishu_accessor import FeishuAccessor
+
+                    included_entries = [
+                        entry_map[cf.path.resolve()]
+                        for cf in processable_files
+                        if cf.path.resolve() in entry_map
+                    ]
+                    manifest_path = FeishuAccessor._write_source_url_manifest(
+                        source_path, included_entries
+                    )
+                    if manifest_path is not None:
+                        manifest_rel = (
+                            manifest_path.resolve().relative_to(source_path.resolve()).as_posix()
+                        )
+                        processable_files.append(
+                            ClassifiedFile(manifest_path, manifest_rel, CLASS_PROCESSABLE)
+                        )
                 processable_files.sort(key=lambda item: item.rel_path)
             warnings.extend(scan_result.warnings)
             source_skipped_items = self._source_skipped_items(

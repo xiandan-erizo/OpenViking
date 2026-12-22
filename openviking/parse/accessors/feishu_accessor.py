@@ -3263,7 +3263,10 @@ class FeishuAccessor(DataAccessor):
             http_status = getattr(raw, "status_code", None)
             detail = getattr(raw_resp, "msg", "") or f"HTTP {http_status}"
             if http_status == 403:
-                detail = f"{detail} (missing Feishu permission docs:document.media:download)"
+                detail = (
+                    f"{detail} (missing Feishu permission docs:document.media:download, "
+                    "or document copy/export restriction for read-only app)"
+                )
             log_fn = logger.warning if http_status == 403 else logger.info
             log_fn(
                 "Image download rejected; omitting image: %s",
@@ -3768,7 +3771,6 @@ class FeishuAccessor(DataAccessor):
                 markdown_parts.append("\n\n".join(parts))
                 continue
 
-            parts.append(f"**Dimensions:** {row_count} rows x {col_count} columns")
             rows_to_read = min(row_count, config.max_rows_per_sheet)
             rows = self._read_sheet_range(
                 token,
@@ -3778,7 +3780,11 @@ class FeishuAccessor(DataAccessor):
                 feishu_access_token=feishu_access_token,
             )
             if rows:
+                actual_cols = max((len(r) for r in rows), default=0)
+                parts.append(f"**Dimensions:** {len(rows)} rows x {actual_cols} columns")
                 parts.append(format_table_to_markdown(rows, has_header=True))
+            else:
+                parts.append("*Empty sheet*")
             if row_count > config.max_rows_per_sheet:
                 parts.append(
                     f"\n*... {row_count - config.max_rows_per_sheet} more rows truncated ...*"
@@ -3895,10 +3901,8 @@ class FeishuAccessor(DataAccessor):
 
     @staticmethod
     def _trim_sheet_rows(rows: List[List[str]]) -> List[List[str]]:
-        """Trim trailing completely empty rows and trailing completely empty columns."""
-        trimmed = list(rows)
-        while trimmed and all(not str(cell).strip() for cell in trimmed[-1]):
-            trimmed.pop()
+        """Drop completely empty rows and trim trailing completely empty columns."""
+        trimmed = [row for row in rows if any(str(cell).strip() for cell in row)]
         if not trimmed:
             return []
         max_col = 0

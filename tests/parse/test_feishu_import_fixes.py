@@ -269,3 +269,31 @@ def test_write_source_url_manifest(tmp_path):
     assert manifest == root / "_feishu_sources.md"
     content = manifest.read_text(encoding="utf-8")
     assert "| 资质/渗透报告.pdf | file | https://xcn4e0le81w4.feishu.cn/wiki/Abc123 |" in content
+
+
+def test_trim_sheet_rows_drops_interior_empty_rows():
+    rows = [
+        ["标签", "问题", ""],
+        ["", "   ", ""],
+        ["费控", "卡单", ""],
+        ["", "", ""],
+    ]
+    assert FeishuAccessor._trim_sheet_rows(rows) == [
+        ["标签", "问题"],
+        ["费控", "卡单"],
+    ]
+
+
+def test_format_table_to_markdown_compact_for_wide_prose_columns():
+    from openviking.parse.base import format_table_to_markdown
+
+    long_answer = "解决方案" * 30  # 120 chars > 40
+    md = format_table_to_markdown(
+        [["标签", "解决方案"], ["费控", "短答"], ["费控", long_answer]],
+        has_header=True,
+    )
+    lines = md.splitlines()
+    assert lines[0] == "| 标签 | 解决方案 |"
+    assert lines[1] == "| --- | --- |"
+    assert lines[2] == "| 费控 | 短答 |"
+    assert len(lines[2]) < 30

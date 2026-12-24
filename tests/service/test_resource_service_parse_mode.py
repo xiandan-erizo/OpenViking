@@ -141,6 +141,50 @@ async def test_no_split_watch_replay_preserves_auto_bound_file_target(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("public_resource_dns")
+async def test_no_split_watch_replay_preserves_parse_mode_with_explicit_to(
+    watch_store,
+    watch_vfs,
+    service: ResourceService,
+    ctx: RequestContext,
+):
+    watch_manager = WatchManager(watch_store, viking_fs=watch_vfs, resource_service=service)
+    service._watch_manager = watch_manager
+
+    result = await service.add_resource(
+        path="https://example.com/guide.md",
+        ctx=ctx,
+        to="viking://resources/explicit-no-split",
+        watch_interval=30.0,
+        args={"parse_mode": "no_split"},
+    )
+    assert result["root_uri"] == "viking://resources/explicit-no-split"
+    initial_message = service._enqueue_add_resource_job.await_args.args[0]
+    assert initial_message.parse_mode == "no_split"
+
+    tasks = await watch_manager.get_all_tasks(
+        account_id=ctx.account_id,
+        user_id=ctx.user.user_id,
+        role=str(ctx.role),
+    )
+    assert len(tasks) == 1
+    task = tasks[0]
+    assert task.to_uri == "viking://resources/explicit-no-split"
+    assert task.processor_kwargs["parse_mode"] == "no_split"
+
+    first_run = await watch_store.get_state(task.task_id)
+    await watch_manager.finish_run(
+        task.task_id, first_run.current_run_id, WatchRunResult(status="completed")
+    )
+    await watch_vfs.mkdir(task.to_uri, ctx=ctx)
+    assert await watch_manager.trigger(task.task_id)
+
+    replay_message = service._enqueue_add_resource_job.await_args.args[0]
+    assert replay_message.root_uri == "viking://resources/explicit-no-split"
+    assert replay_message.parse_mode == "no_split"
+
+
+@pytest.mark.asyncio
 async def test_no_split_defers_initial_root_when_parent_targeted(
     service: ResourceService,
     ctx: RequestContext,
